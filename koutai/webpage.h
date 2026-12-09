@@ -348,6 +348,19 @@ main{max-width:1440px}
 </section>
 
 <section class="card">
+  <h2>Page login</h2>
+  <div class="hint" style="margin:0 0 4px">Ask for a user name and password before anyone can use the light from this page, the app or the HTTP API.
+    The admin account always works too, so you can't lock yourself out.</div>
+  <label class="chk"><input type="checkbox" id="lOn"> Require login</label>
+  <div class="row"><div class="grow"><label class="s">User name</label><input id="lUser" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="23" autocomplete="off"></div></div>
+  <div class="row"><div class="grow"><label class="s" id="lPwLbl">Login password (4-32 characters)</label><input id="lPw" type="password" autocomplete="new-password"></div></div>
+  <div class="row"><div class="grow"><input id="lPw2" type="password" autocomplete="new-password" placeholder="Repeat login password"></div></div>
+  <div class="row"><button id="lSave" class="pri grow">Save</button></div>
+  <div class="row"><button id="lOut" class="ghost grow">Sign out all other devices</button></div>
+  <div id="lMsg" class="msg hidden"></div>
+</section>
+
+<section class="card">
   <h2>Backup</h2>
   <div class="hint" style="margin:0 0 4px">Save schedules, light and device settings and usage history to a file. Restore it after a reset, or onto another light.</div>
   <label class="chk"><input type="checkbox" id="bkWifi"> Include the Wi-Fi password</label>
@@ -371,7 +384,7 @@ main{max-width:1440px}
     <button id="fwBtn" class="grow">Firmware update</button>
     <button id="restartBtn" class="grow">Restart</button>
   </div>
-  <div class="row"><button id="lockBtn" class="ghost grow">Lock settings</button></div>
+  <div class="row"><button id="lockBtn" class="ghost grow">Lock settings</button><button id="outBtn" class="ghost grow hidden">Sign out</button></div>
 </section>
 </div>
 </div>
@@ -420,15 +433,19 @@ function msg(id,text,kind){const m=$('#'+id);m.textContent=text;m.className='msg
 async function api(path,params){
   try{
     const r=await fetch(path,{method:'POST',body:new URLSearchParams(params)});
+    if(r.status===401)return signedOut();
     if(!r.ok)throw new Error(await r.text());
     render(await r.json());return true;
   }catch(e){toast(e.message||'Request failed');return false}
 }
 function setConn(ok){$('#conn').classList.toggle('off',!ok);$('#live').textContent=ok?(wsOk?'live':'connected'):'offline'}
 async function refresh(){
-  try{const r=await fetch('/api/state',{cache:'no-store'});render(await r.json());setConn(true)}
+  try{const r=await fetch('/api/state',{cache:'no-store'});if(r.status===401)return signedOut();render(await r.json());setConn(true)}
   catch(e){setConn(false)}
 }
+// Page login is on and this browser isn't signed in (any more): the server
+// answers "/" with the sign-in page.
+function signedOut(){location.replace('/');return false}
 // Live updates: every open page gets changes instantly through a WebSocket.
 // If it can't connect (e.g. a captive-portal browser), the page polls instead.
 function connectWs(){
@@ -509,6 +526,7 @@ function render(s){
     b.classList.remove('hidden');
     if(!portalShown){portalShown=true;showTab('set')}
   }else b.classList.add('hidden');
+  $('#outBtn').classList.toggle('hidden',!s.login);
   $('#createCard').classList.toggle('hidden',!s.needPw);
   if(s.needPw){$('#lockCard').classList.add('hidden');$('#setBody').classList.add('hidden')}
   else if($('#setBody').classList.contains('hidden'))$('#lockCard').classList.remove('hidden');
@@ -767,6 +785,7 @@ async function unlock(p,quiet){
     setTz(s.tz);$('#dWatts').value=s.watts;
     if(!$('#wSsid').value)$('#wSsid').value=s.ssid;
     $('#newPw').value='';$('#newPw2').value='';$('#pw').value='';
+    renderLogin(s.login||{});
     renderWifiCur();
   }catch(e){pw=null;if(!quiet)toast(e.message)}
 }
@@ -794,6 +813,34 @@ $('#fwBtn').onclick=()=>{location.href='/update'};
 $('#restartBtn').onclick=async()=>{
   if(!confirm('Restart the light? It will be back in about 10 seconds.'))return;
   try{await aFetch('/api/restart',{method:'POST'});toast('Restarting…')}catch(e){toast(e.message)}
+};
+
+// ---------- page login ----------
+let loginCfg={};
+function renderLogin(l){
+  loginCfg=l;$('#lOn').checked=!!l.on;$('#lUser').value=l.user||'';
+  $('#lPw').value='';$('#lPw2').value='';
+  $('#lPwLbl').textContent=l.hasPw?'New login password (leave empty to keep it)':'Login password (4-32 characters)';
+  $('#lOut').classList.toggle('hidden',!l.on);
+}
+async function saveLogin(extra){
+  const on=$('#lOn').checked,u=$('#lUser').value.trim(),a=$('#lPw').value,b=$('#lPw2').value;
+  if(on&&!u){msg('lMsg','Type a user name','err');return}
+  if(a&&(a.length<4||a.length>32||!ascii.test(a))){msg('lMsg','Password: 4-32 characters, no accents or emoji','err');return}
+  if(a!==b){msg('lMsg','The passwords don\'t match','err');return}
+  if(on&&!a&&!loginCfg.hasPw){msg('lMsg','Choose a login password','err');return}
+  try{
+    await aFetch('/api/login/save',{method:'POST',body:new URLSearchParams(Object.assign({on:on?1:0,user:u,pw:a},extra||{}))});
+    const s=await aFetch('/api/settings');renderLogin(s.login||{});
+    msg('lMsg',extra?'Other devices are signed out':on?'Login is on':'Login is off','ok');
+    refresh();
+  }catch(e){msg('lMsg',e.message,'err')}
+}
+$('#lSave').onclick=()=>saveLogin();
+$('#lOut').onclick=()=>{if(confirm('Sign out every other phone and computer? They will need the login again.'))saveLogin({signout:1})};
+$('#outBtn').onclick=async()=>{
+  try{await fetch('/api/logout',{method:'POST'})}catch(e){}
+  lockSettings();location.replace('/');
 };
 
 function renderWifiCur(){
@@ -965,6 +1012,60 @@ $('#installBtn').onclick=async()=>{if(!installEvt)return;installEvt.prompt();try
 renderInstall();
 
 refresh();connectWs();
+</script>
+</body>
+</html>
+)rawliteral";
+
+// Sign-in page, served at "/" instead of the app while the page login is on
+// and the browser has no valid cookie.
+const char LOGIN_HTML[] PROGMEM = R"rawliteral(<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#111318">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" type="image/png" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Koutai">
+<title>Koutai - Sign in</title>
+<style>
+body{margin:0;font:16px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:#111318;color:#e9ecf2;
+ min-height:100vh;display:flex;align-items:center;justify-content:center}
+form{width:100%;max-width:340px;margin:16px;background:#1b1e26;border:1px solid #2a2f3a;border-radius:16px;padding:22px}
+h1{font-size:22px;margin:0 0 4px;letter-spacing:.5px}
+p{color:#8a92a3;font-size:14px;margin:0 0 16px}
+input,button{width:100%;box-sizing:border-box;font:inherit;border-radius:10px;padding:12px;margin-bottom:10px}
+input{background:#111318;color:#e9ecf2;border:1px solid #2a2f3a}
+input:focus{outline:none;border-color:#ffc24b}
+button{background:#ffc24b;color:#111318;border:0;font-weight:600;cursor:pointer}
+button:disabled{opacity:.6}
+#m{color:#ff6b6b;font-size:14px;min-height:20px}
+</style>
+</head>
+<body>
+<form id="f">
+  <h1>&#x5149;&#x5E2F; Koutai</h1>
+  <p>Sign in to use the light.</p>
+  <input id="u" name="username" autocomplete="username" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="User name" required>
+  <input id="p" name="password" type="password" autocomplete="current-password" placeholder="Password" required>
+  <button id="b">Sign in</button>
+  <div id="m"></div>
+</form>
+<script>
+const f=document.getElementById('f'),b=document.getElementById('b'),m=document.getElementById('m');
+f.onsubmit=async e=>{
+  e.preventDefault();b.disabled=true;m.textContent='';
+  try{
+    const r=await fetch('/api/login',{method:'POST',body:new URLSearchParams({user:f.u.value.trim(),pw:f.p.value})});
+    if(r.ok){location.replace('/');return}
+    m.textContent=await r.text();f.p.value='';f.p.focus();
+  }catch(x){m.textContent='The light is not answering'}
+  b.disabled=false;
+};
 </script>
 </body>
 </html>
