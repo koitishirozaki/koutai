@@ -112,7 +112,16 @@ Wi-Fi, the device **name** (the `http://<name>.local` address), **timezone**, th
 **strip power** used for energy estimates. Changing the name or password restarts the light.
 **Forgot the admin password?** Set `RESET_SAVED_NETWORK` to `true` in `config.h`, upload over USB, then set it
 back to `false` and upload again. The light forgets its Wi-Fi, password, name, timezone and strip power and starts the
-first-time setup again; schedules, messages and usage history are kept.
+first-time setup again; schedules, messages and usage history are kept. It also turns the page login off.
+
+### Page login (optional)
+
+Off by default. Turn on **Require login** in Settings › *Page login* and choose a user name and password (4-32
+characters). From then on the page shows a sign-in screen, and the control API and the live updates refuse anyone
+who isn't signed in. A browser stays signed in for a year (cookie), until you tap **Sign out** or
+**Sign out all other devices**. The admin account (`admin` + admin password) is always accepted on the sign-in
+screen, so you can't lock yourself out. Only a salted hash of the login password is stored. After 5 wrong tries,
+sign-in pauses for 30 seconds.
 
 ## Activity tab
 
@@ -202,6 +211,12 @@ Settings and schedules are kept. If an update ever breaks Wi-Fi (e.g. a wrong pa
 Settings endpoints (`/api/settings`, `/api/wifi/save`, `/api/restart`, `/api/backup`, `/api/restore`) need HTTP Basic auth with
 user `admin` and the admin password. `POST /api/admin/create pw=...` creates the password and only works while none exists.
 
+When the page login is on, every control endpoint above (and the WebSocket) also needs to be signed in: scripts
+can send HTTP Basic auth with the login or the admin account, e.g.
+`curl -u myuser:mypass -X POST -d on=toggle http://koutai.local/api/light`.
+`POST /api/login user=..&pw=..` signs a browser in, `POST /api/logout` signs it out, and
+`POST /api/login/save on=0|1 user=.. [pw=..] [signout=1]` (admin auth) changes the login.
+
 ## Security notes
 
 - No passwords or keys are in the source code or the repository.
@@ -210,6 +225,9 @@ user `admin` and the admin password. `POST /api/admin/create pw=...` creates the
 - The light uses plain HTTP (the ESP8266 is too small for HTTPS with a web server), so passwords are only as private as
   your Wi-Fi. Keep it on a password-protected network and don't port-forward it to the internet.
 - Backups include the Wi-Fi password only if you tick that box; the admin password is never included.
+  The page login isn't included either, so set it again after restoring onto a new light.
+- The admin password is stored as-is on the light, because the Arduino IDE upload and `/update` need it that way.
+  The page login password is stored only as a salted hash.
 
 Example: `curl -X POST -d on=toggle http://koutai.local/api/light`
 

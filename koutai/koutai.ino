@@ -34,19 +34,22 @@
 #include <EEPROM.h>
 #include <time.h>
 #include <stdarg.h>
+#include <bearssl/bearssl_hash.h>
+#include <libb64/cdecode.h>
 
 #include "config.h"
 #include "webpage.h"
 #include "icons.h"
 
 // Shown at the bottom of the page: handy to confirm an OTA update worked.
-#define FW_VERSION "2.3.0"
+#define FW_VERSION "2.4.0"
 
 // ---------------------------------------------------------------------------
-//  Persistent data (emulated EEPROM, three independent blocks)
+//  Persistent data (emulated EEPROM, independent blocks with their own magic)
 // ---------------------------------------------------------------------------
 #define EEPROM_SIZE    1024
 #define ADDR_SETTINGS  0
+#define ADDR_AUTH      160   // page login; Settings must stay below this
 #define ADDR_NET       256
 #define ADDR_STATS     512
 #define ADDR_MSGS      704
@@ -59,6 +62,7 @@ static const uint32_t SETTINGS_MAGIC = 0x48494B06;  // bump when layout changes
 static const uint32_t NET_MAGIC      = 0x4E455401;
 static const uint32_t STATS_MAGIC    = 0x53544101;
 static const uint32_t MSGS_MAGIC     = 0x4D534701;
+static const uint32_t AUTH_MAGIC     = 0x4C4F4701;
 
 struct Schedule {
   uint8_t used;        // slot occupied
@@ -120,7 +124,23 @@ struct Stats {
   DayStat  days[STATS_DAYS];  // [0] = most recent day
 };
 
-static_assert(ADDR_SETTINGS + sizeof(Settings) <= ADDR_NET, "Settings too big");
+// Optional login for the Control page (Settings > Page login). Off by default.
+// The password is kept only as a salted, repeated SHA-256 hash. `key` is the
+// value of the "kt" cookie handed out at sign-in; making a new one signs every
+// device out.
+struct AuthConfig {
+  uint32_t magic;
+  uint8_t  enabled;
+  uint8_t  hasPw;
+  uint8_t  pad[2];
+  char     user[24];
+  uint8_t  salt[16];
+  uint8_t  hash[32];
+  uint8_t  key[16];
+};
+
+static_assert(ADDR_SETTINGS + sizeof(Settings) <= ADDR_AUTH, "Settings too big (lower MAX_SCHEDULES)");
+static_assert(ADDR_AUTH + sizeof(AuthConfig) <= ADDR_NET, "AuthConfig too big");
 static_assert(ADDR_NET + sizeof(NetConfig) <= ADDR_STATS, "NetConfig too big");
 // Saved Morse messages ("Messages" card on the Control tab).
 struct Messages {
@@ -135,6 +155,7 @@ static_assert(ADDR_STATS + sizeof(Stats) <= ADDR_MSGS, "Stats too big");
 static_assert(ADDR_MSGS + sizeof(Messages) <= EEPROM_SIZE, "Messages too big");
 
 Settings  settings;
+AuthConfig auth;
 NetConfig net;
 Stats     stats;
 Messages  msgs;
@@ -255,8 +276,15 @@ void netDefaults() {
   net.stripDeciWatts = (uint16_t)(STRIP_WATTS * 10 + 0.5f);
 }
 
+void authDefaults() {
+  memset(&auth, 0, sizeof(auth));
+  auth.magic = AUTH_MAGIC;
+  ESP.random(auth.key, sizeof(auth.key));
+}
+
 void saveAll() {
   EEPROM.put(ADDR_SETTINGS, settings);
+  EEPROM.put(ADDR_AUTH, auth);
   EEPROM.put(ADDR_NET, net);
   EEPROM.put(ADDR_STATS, stats);
   EEPROM.put(ADDR_MSGS, msgs);
@@ -303,6 +331,17 @@ void loadAll() {
   if (!net.hostname[0]) copyStr(net.hostname, sizeof(net.hostname), DEVICE_HOSTNAME);
   if (!net.tz[0]) copyStr(net.tz, sizeof(net.tz), TZ_INFO);
   if (net.stripDeciWatts == 0 || net.stripDeciWatts > 2000) net.stripDeciWatts = (uint16_t)(STRIP_WATTS * 10 + 0.5f);
+
+  // Login block: new on devices updated from older firmware (reads as "off").
+  // RESET_SAVED_NETWORK also turns the login off and forgets it.
+  EEPROM.get(ADDR_AUTH, auth);
+  if (auth.magic != AUTH_MAGIC || RESET_SAVED_NETWORK) {
+    authDefaults();
+    dirty = true;
+    Serial.println(F("[cfg] page login: off"));
+  }
+  auth.user[sizeof(auth.user) - 1] = 0;
+  if (!auth.hasPw || !auth.user[0]) auth.enabled = 0;
 
   EEPROM.get(ADDR_STATS, stats);
   if (stats.magic != STATS_MAGIC) {
@@ -815,6 +854,8 @@ String buildState() {
   j += '}';
   j += F(",\"host\":");            jsonStr(j, net.hostname);
   j += F(",\"user\":");            jsonStr(j, ADMIN_USERNAME);
+  j += F(",\"login\":");
+  j += auth.enabled ? F("true") : F("false");
   j += F(",\"needPw\":");
   j += net.adminPass[0] ? F("false") : F("true");
   j += F(",\"fw\":\"" FW_VERSION "\"");
@@ -827,7 +868,10 @@ void sendJson(const String &j) {
   server.send(200, "application/json", j);
 }
 
-void sendState() { sendJson(buildState()); }
+void sendState() {
+  if (!requireLogin()) return;
+  sendJson(buildState());
+}
 
 void sendError(int code, const __FlashStringHelper *msg) {
   server.send(code, "text/plain", String(msg));
@@ -855,6 +899,139 @@ bool checkAuth() {
   if (server.authenticate(ADMIN_USERNAME, net.adminPass)) return true;
   server.send(401, "text/plain", "Wrong password");
   return false;
+}
+
+// ---------------------------------------------------------------------------
+//  Page login (optional, Settings > Page login)
+//  When on, the page, the control API and the live updates need either the
+//  "kt" cookie from signing in, or HTTP Basic auth (curl -u user:pass) with the
+//  login or the admin account. The admin account always works, so it doubles
+//  as the recovery path; RESET_SAVED_NETWORK in config.h turns the login off.
+// ---------------------------------------------------------------------------
+#define LOGIN_HASH_ROUNDS  1000   // ~tens of ms per check (guess, not measured)
+#define LOGIN_MAX_FAILS    5      // wrong tries before a pause
+#define LOGIN_LOCK_MS      30000UL
+#define LOGIN_COOKIE_DAYS  365
+
+uint8_t  loginFails = 0;
+uint32_t loginLockUntil = 0;
+
+void hashLoginPass(const char *pw, const uint8_t *salt, uint8_t *out) {
+  br_sha256_context c;
+  br_sha256_init(&c);
+  br_sha256_update(&c, salt, 16);
+  br_sha256_update(&c, pw, strlen(pw));
+  br_sha256_out(&c, out);
+  for (int i = 1; i < LOGIN_HASH_ROUNDS; i++) {
+    br_sha256_init(&c);
+    br_sha256_update(&c, out, 32);
+    br_sha256_update(&c, salt, 16);
+    br_sha256_out(&c, out);
+  }
+}
+
+bool sameBytes(const uint8_t *a, const uint8_t *b, size_t n) {
+  uint8_t d = 0;
+  for (size_t i = 0; i < n; i++) d |= a[i] ^ b[i];
+  return d == 0;
+}
+
+String loginKeyHex() {
+  static const char hx[] = "0123456789abcdef";
+  String h;
+  h.reserve(sizeof(auth.key) * 2);
+  for (uint8_t i = 0; i < sizeof(auth.key); i++) { h += hx[auth.key[i] >> 4]; h += hx[auth.key[i] & 15]; }
+  return h;
+}
+
+// True when a Cookie header holds kt=<current key>.
+bool cookieHasKey(const String &c) {
+  String want = String(F("kt=")) + loginKeyHex();
+  int i = c.indexOf(want);
+  while (i >= 0) {
+    bool startOk = (i == 0 || c[i - 1] == ' ' || c[i - 1] == ';');
+    size_t end = i + want.length();
+    bool endOk = (end == c.length() || c[end] == ';' || c[end] == ' ');
+    if (startOk && endOk) return true;
+    i = c.indexOf(want, i + 1);
+  }
+  return false;
+}
+
+bool loginLocked() {
+  return loginFails >= LOGIN_MAX_FAILS && (int32_t)(millis() - loginLockUntil) < 0;
+}
+
+// Checks a user name and password against the login and the admin account.
+bool loginCredentialsOk(const String &user, const String &pass) {
+  if (net.adminPass[0] && user == ADMIN_USERNAME && pass == net.adminPass) return true;
+  if (!auth.enabled || !auth.hasPw || user != auth.user) return false;
+  uint8_t h[32];
+  hashLoginPass(pass.c_str(), auth.salt, h);
+  return sameBytes(h, auth.hash, sizeof(h));
+}
+
+void loginResult(bool ok) {
+  if (ok) { loginFails = 0; return; }
+  if (loginFails < 255) loginFails++;
+  if (loginFails >= LOGIN_MAX_FAILS) loginLockUntil = millis() + LOGIN_LOCK_MS;
+}
+
+// "Authorization: Basic ..." from scripts (curl -u). Not sent by the page.
+bool basicLoginOk() {
+  String h = server.header("Authorization");
+  if (!h.startsWith(F("Basic "))) return false;
+  if (loginLocked()) return false;
+  String b64 = h.substring(6);
+  b64.trim();
+  if (b64.length() == 0 || b64.length() > 120) return false;
+  char dec[96];
+  int n = base64_decode_chars(b64.c_str(), b64.length(), dec);
+  if (n <= 0 || n >= (int)sizeof(dec)) return false;
+  dec[n] = 0;
+  char *colon = strchr(dec, ':');
+  if (!colon) return false;
+  *colon = 0;
+  bool ok = loginCredentialsOk(String(dec), String(colon + 1));
+  loginResult(ok);
+  return ok;
+}
+
+bool loggedIn() {
+  if (!auth.enabled) return true;
+  if (cookieHasKey(server.header("Cookie"))) return true;
+  return basicLoginOk();
+}
+
+// For the control endpoints: true if allowed, otherwise answers 401.
+bool requireLogin() {
+  if (loggedIn()) return true;
+  server.send(401, "text/plain", "Sign in first");
+  return false;
+}
+
+void setLoginCookie() {
+  String c = String(F("kt=")) + loginKeyHex() +
+             F("; Path=/; Max-Age=") + String(LOGIN_COOKIE_DAYS * 86400L) +
+             F("; HttpOnly; SameSite=Strict");
+  server.sendHeader(F("Set-Cookie"), c);
+}
+
+// Live updates: when the login is on, the WebSocket handshake must carry the
+// cookie too (browsers send it to port 81 as well, cookies ignore the port).
+const char *WS_LOGIN_HEADERS[] = {"Cookie"};
+bool wsHeaderOk(String name, String value) {
+  if (!auth.enabled || !name.equalsIgnoreCase(F("Cookie"))) return true;
+  return cookieHasKey(value);
+}
+void applyWsLogin() {
+  webSocket.onValidateHttpHeader(wsHeaderOk, WS_LOGIN_HEADERS, auth.enabled ? 1 : 0);
+}
+
+// New cookie value: every signed-in device (and live connection) is signed out.
+void rotateLoginKey() {
+  ESP.random(auth.key, sizeof(auth.key));
+  webSocket.disconnect();
 }
 
 // ---------------------------------------------------------------------------
@@ -1093,11 +1270,13 @@ bool captiveRedirect() {
 void handleRoot() {
   if (captiveRedirect()) return;
   server.sendHeader(F("Cache-Control"), F("no-cache"));
+  if (!loggedIn()) return server.send_P(200, "text/html", LOGIN_HTML);
   server.send_P(200, "text/html", INDEX_HTML);
 }
 
 // POST /api/light   on=0|1|toggle  brightness=1..100  effect=0..5  speed=1..100  low=1..100
 void handleLight() {
+  if (!requireLogin()) return;
   int on = -1;
   if (server.hasArg("on")) {
     String v = server.arg("on");
@@ -1123,6 +1302,7 @@ void handleLight() {
 
 // POST /api/timer   seconds=N  action=0|1      or   cancel=1
 void handleTimer() {
+  if (!requireLogin()) return;
   String src = webSource();
   if (argLong("cancel", 0) == 1) {
     if (timerActive) addLog(LOG_SYSTEM, "Timer cancelled · %s", src.c_str());
@@ -1144,6 +1324,7 @@ void handleTimer() {
 
 // POST /api/schedule  id (optional; omitted = new)  enabled hour minute days action brightness effect
 void handleScheduleSave() {
+  if (!requireLogin()) return;
   long id = argLong("id", -1);
   if (id < -1 || id >= MAX_SCHEDULES) return sendError(400, F("invalid id"));
   bool isNew = (id == -1);
@@ -1189,6 +1370,7 @@ void handleScheduleSave() {
 
 // POST /api/schedule/delete  id
 void handleScheduleDelete() {
+  if (!requireLogin()) return;
   long id = argLong("id", -1);
   if (id < 0 || id >= MAX_SCHEDULES) return sendError(400, F("invalid id"));
   Schedule &s = settings.schedules[id];
@@ -1206,6 +1388,7 @@ void handleScheduleDelete() {
 // ---------------------------------------------------------------------------
 // GET /api/log  -> newest first
 void handleLog() {
+  if (!requireLogin()) return;
   String j;
   j.reserve(LOG_SIZE * 100);
   j += F("{\"seq\":");
@@ -1240,6 +1423,7 @@ void handleLog() {
 
 // GET /api/stats
 void handleStats() {
+  if (!requireLogin()) return;
   String j;
   j.reserve(900);
   j += F("{\"today\":");
@@ -1284,7 +1468,10 @@ void handleSettingsGet() {
   j += F(",\"tz\":");     jsonStr(j, net.tz);
   j += F(",\"watts\":");  j += String(net.stripDeciWatts / 10.0f, 1);
   j += F(",\"ssid\":");   jsonStr(j, net.ssid);
-  j += '}';
+  j += F(",\"login\":{\"on\":"); j += auth.enabled ? F("true") : F("false");
+  j += F(",\"user\":");  jsonStr(j, auth.user);
+  j += F(",\"hasPw\":"); j += auth.hasPw ? F("true") : F("false");
+  j += F("}}");
   sendJson(j);
 }
 
@@ -1360,8 +1547,77 @@ void handleSettingsSave() {
   sendJson(j);
 }
 
+// POST /api/login  user pw   (the sign-in page; also accepts the admin account)
+void handleLogin() {
+  if (!auth.enabled) { setLoginCookie(); return sendJson(F("{\"ok\":true}")); }
+  if (loginLocked()) return sendError(429, F("Too many wrong tries. Wait 30 seconds."));
+  String user = server.arg("user");
+  String pw = server.arg("pw");
+  bool ok = user.length() && user.length() < 40 && pw.length() <= 64 && loginCredentialsOk(user, pw);
+  loginResult(ok);
+  String src = webSource();
+  if (!ok) {
+    addLog(LOG_SYSTEM, "Wrong sign-in · %s", src.c_str());
+    return sendError(401, F("Wrong user name or password"));
+  }
+  addLog(LOG_SYSTEM, "Signed in · %s", src.c_str());
+  setLoginCookie();
+  sendJson(F("{\"ok\":true}"));
+}
+
+// POST /api/logout   (this browser only)
+void handleLogout() {
+  server.sendHeader(F("Set-Cookie"), F("kt=; Path=/; Max-Age=0; HttpOnly; SameSite=Strict"));
+  sendJson(F("{\"ok\":true}"));
+}
+
+bool validLoginUser(const String &u) {
+  if (u.length() < 1 || u.length() >= sizeof(auth.user) || !printableAscii(u)) return false;
+  return u.indexOf(':') < 0;
+}
+
+// POST /api/login/save  on=0|1  user  [pw]  [signout=1]   (needs admin password)
+// Turning the login on, changing its password or signout=1 signs every
+// device out, except the one making the change (it gets the new cookie).
+void handleLoginSave() {
+  if (!checkAuth()) return;
+  bool on = server.arg("on") == "1";
+  String user = server.arg("user");
+  user.trim();
+  String pw = server.arg("pw");
+  bool signout = server.arg("signout") == "1";
+
+  if (on || user.length()) {
+    if (!validLoginUser(user)) return sendError(400, F("User name: 1-23 characters, no ':'"));
+  }
+  if (pw.length() && (pw.length() < 4 || pw.length() > 32 || !printableAscii(pw)))
+    return sendError(400, F("Login password: 4-32 characters (letters, numbers, symbols)"));
+  if (on && !pw.length() && !auth.hasPw) return sendError(400, F("Choose a login password"));
+
+  bool rotate = signout || (on && !auth.enabled) || pw.length() || (on && user != auth.user);
+  if (user.length()) copyStr(auth.user, sizeof(auth.user), user.c_str());
+  if (pw.length()) {
+    ESP.random(auth.salt, sizeof(auth.salt));
+    hashLoginPass(pw.c_str(), auth.salt, auth.hash);
+    auth.hasPw = 1;
+  }
+  bool was = auth.enabled;
+  auth.enabled = on ? 1 : 0;
+  if (rotate) rotateLoginKey();
+  saveAll();
+  applyWsLogin();
+
+  String src = webSource();
+  if (on != was) addLog(LOG_SYSTEM, on ? "Page login turned on · %s" : "Page login turned off · %s", src.c_str());
+  else if (rotate) addLog(LOG_SYSTEM, "Page login changed, devices signed out · %s", src.c_str());
+  if (auth.enabled) setLoginCookie();
+  notifyState();
+  sendJson(F("{\"ok\":true}"));
+}
+
 // GET /api/wifi/scan -> {"scanning":true} until results are ready
 void handleWifiScan() {
+  if (!requireLogin()) return;
   int n = WiFi.scanComplete();
   if (n == -2) {                 // not started yet
     WiFi.scanNetworks(true, false);
@@ -1448,6 +1704,7 @@ void handleWifiSave() {
 
 // GET /api/wifi/status
 void handleWifiStatus() {
+  if (!requireLogin()) return;
   static const char *const names[] = {"idle", "trying", "connected", "failed", "reverted"};
   String j;
   j.reserve(160);
@@ -1477,6 +1734,7 @@ const char MSG_RULES[] = "Use up to 31 letters, numbers, spaces and . , ? ! / - 
 
 // POST /api/morse/play   id=N  or  text=...   [repeat=0..10] [unit=60..1000]
 void handleMorsePlay() {
+  if (!requireLogin()) return;
   long unit = argLong("unit", -1), rep = argLong("repeat", -1);
   if (unit != -1 && (unit < 60 || unit > 1000)) return sendError(400, F("unit must be 60..1000 ms"));
   if (rep != -1 && (rep < 0 || rep > 10)) return sendError(400, F("repeat must be 0..10"));
@@ -1498,6 +1756,7 @@ void handleMorsePlay() {
 
 // POST /api/morse/stop
 void handleMorseStop() {
+  if (!requireLogin()) return;
   String src = webSource();
   stopMorse(src.c_str());
   sendState();
@@ -1505,6 +1764,7 @@ void handleMorseStop() {
 
 // POST /api/morse/settings   unit=60..1000  repeat=0..10
 void handleMorseSettings() {
+  if (!requireLogin()) return;
   long unit = argLong("unit", -1), rep = argLong("repeat", -1);
   if (unit != -1 && (unit < 60 || unit > 1000)) return sendError(400, F("unit must be 60..1000 ms"));
   if (rep != -1 && (rep < 0 || rep > 10)) return sendError(400, F("repeat must be 0..10"));
@@ -1516,6 +1776,7 @@ void handleMorseSettings() {
 
 // POST /api/morse/save   [id=N to edit]  text=...
 void handleMorseSave() {
+  if (!requireLogin()) return;
   char text[MSG_LEN];
   if (!normalizeMsg(server.arg("text"), text, sizeof(text)))
     return server.send(400, "text/plain", MSG_RULES);
@@ -1534,6 +1795,7 @@ void handleMorseSave() {
 
 // POST /api/morse/delete   id=N
 void handleMorseDelete() {
+  if (!requireLogin()) return;
   long id = argLong("id", -1);
   if (id < 0 || id >= MAX_MSGS) return sendError(400, F("invalid id"));
   if (msgs.text[id][0]) {
@@ -1901,12 +2163,17 @@ void setup() {
   server.on("/apple-touch-icon-precomposed.png", HTTP_GET, []() { sendPng(ICON_APPLE_180, sizeof(ICON_APPLE_180)); });
   server.on("/favicon.ico", HTTP_GET, []() { sendPng(ICON_192, sizeof(ICON_192)); });
   server.on("/api/admin/create", HTTP_POST, handleAdminCreate);
+  server.on("/api/login", HTTP_POST, handleLogin);
+  server.on("/api/logout", HTTP_POST, handleLogout);
+  server.on("/api/login/save", HTTP_POST, handleLoginSave);
+  server.collectHeaders("Cookie");   // for the page login cookie
   server.onNotFound(handleNotFound);
   enableOta();
   server.begin();
 
   webSocket.begin();
   webSocket.onEvent(onWsEvent);
+  applyWsLogin();
   Serial.println(F("[http] page on port 80, live updates on port 81"));
 }
 

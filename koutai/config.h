@@ -94,9 +94,9 @@
 // Factory reset of the network settings. Set to true, upload over USB once,
 // then set back to false and upload again: forgets the saved Wi-Fi, admin
 // password, name, timezone and strip power, so the light starts the first-time
-// setup again (e.g. if you forgot the admin password). Schedules, messages and
-// usage history are kept.
+// setup again (e.g. if you forgot the admin password). It also turns the
+// optional page login off. Schedules, messages and usage history are kept.
 #define RESET_SAVED_NETWORK false
 
-// Maximum number of schedule entries stored on the device.
+// Maximum number of schedule entries stored on the device (at most 18).
 #define MAX_SCHEDULES   12
