@@ -1,0 +1,62 @@
+# Compiles the koutai/ sketch for ESP8266 on every push and pull request,
+# and keeps the firmware .bin as a downloadable artifact (Actions run page).
+name: Build firmware
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+env:
+  # GUESS: NodeMCU 1.0 board, 4 MB flash with 2 MB FS + OTA space (matches the README's
+  # "4MB (FS:2MB OTA:~1019KB)"). The same .bin runs on a Wemos D1 mini (also 4 MB).
+  FQBN: esp8266:esp8266:nodemcuv2:eesz=4M2M
+  # GUESS: latest esp8266 core 3.x; pin a version (e.g. "esp8266:esp8266@3.1.2") for reproducible builds.
+  CORE: esp8266:esp8266
+  CORE_URL: https://arduino.esp8266.com/stable/package_esp8266com_index.json
+  # GUESS: only external library is "WebSockets" by Markus Sattler, latest version.
+  LIBS: WebSockets
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: arduino/setup-arduino-cli@v2
+
+      - name: Cache Arduino core and libraries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ env.CORE }}-${{ env.LIBS }}-${{ hashFiles('.github/workflows/build.yml') }}
+
+      - name: Install ESP8266 core and libraries
+        run: |
+          arduino-cli core update-index --additional-urls "$CORE_URL"
+          arduino-cli core install "$CORE" --additional-urls "$CORE_URL"
+          arduino-cli lib install $LIBS
+
+      - name: Compile
+        run: |
+          arduino-cli compile --fqbn "$FQBN" --warnings default \
+            --output-dir build koutai 2>&1 | tee compile.log
+
+      - name: Size summary
+        if: always()
+        run: |
+          {
+            echo '### Firmware size'
+            echo '```'
+            grep -E 'Sketch uses|Global variables|IROM|IRAM|DATA|RODATA|BSS' compile.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v6
+        with:
+          name: koutai-${{ github.sha }}
+          path: build/koutai.ino.bin
+          if-no-files-found: error
