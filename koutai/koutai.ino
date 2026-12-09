@@ -2166,8 +2166,7 @@ void setup() {
   server.on("/api/login", HTTP_POST, handleLogin);
   server.on("/api/logout", HTTP_POST, handleLogout);
   server.on("/api/login/save", HTTP_POST, handleLoginSave);
-  static const char *httpHeaders[] = {"Cookie"};
-  server.collectHeaders(httpHeaders, 1);
+  server.collectHeaders("Cookie");   // for the page login cookie
   server.onNotFound(handleNotFound);
   enableOta();
   server.begin();
