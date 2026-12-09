@@ -259,6 +259,16 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
 
 <!-- ======================= SETTINGS ======================= -->
 <div id="tab-set" class="hidden">
+<section class="card hidden" id="createCard">
+  <h2>Create admin password</h2>
+  <div class="hint" style="margin:0 0 12px">First-time setup. This password protects the settings and firmware updates.
+    It's stored only on the light and never shown again, so keep it somewhere safe.</div>
+  <div class="row"><div class="grow"><input id="cPw" type="password" autocomplete="new-password" placeholder="New password (8-32 characters)"></div></div>
+  <div class="row"><div class="grow"><input id="cPw2" type="password" autocomplete="new-password" placeholder="Repeat password"></div></div>
+  <div class="row"><button id="cBtn" class="pri grow">Create password</button></div>
+  <div id="cMsg" class="msg hidden"></div>
+</section>
+
 <section class="card" id="lockCard">
   <h2>Admin password</h2>
   <div class="hint" style="margin:0 0 12px">Needed to change settings. It's the same password used for firmware updates.</div>
@@ -266,7 +276,6 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
     <input id="pw" type="password" class="grow" placeholder="Password" autocomplete="current-password">
     <button id="unlockBtn" class="pri">Unlock</button>
   </div>
-  <div id="pwWarn" class="warn hidden">&#9888; The password is still the default "change-me". Change it below after unlocking.</div>
 </section>
 
 <section class="card" id="appCard">
@@ -311,7 +320,7 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
   <div class="hint" id="dTzHint"></div>
   <div class="row"><div class="grow"><label class="s">Strip power at 100% (watts)</label><input id="dWatts" type="number" min="0.1" max="200" step="0.1" inputmode="decimal"></div></div>
   <div class="hint">Volts &times; amps. Used for the energy estimate on the Activity tab.</div>
-  <div class="row"><div class="grow"><label class="s">New admin password (optional)</label><input id="newPw" type="password" autocomplete="new-password" placeholder="Leave empty to keep the current one"></div></div>
+  <div class="row"><div class="grow"><label class="s">New admin password (optional, 8-32 characters)</label><input id="newPw" type="password" autocomplete="new-password" placeholder="Leave empty to keep the current one"></div></div>
   <div class="row"><div class="grow"><input id="newPw2" type="password" autocomplete="new-password" placeholder="Repeat new password"></div></div>
   <div class="row"><button id="dSave" class="pri grow">Save</button></div>
   <div id="dMsg" class="msg hidden"></div>
@@ -468,12 +477,20 @@ function render(s){
 
   // Network / setup mode
   const n=s.net||{},b=$('#banner');
-  if(n.mode==='portal'){
+  if(s.needPw){
+    b.textContent=n.mode==='portal'
+      ?'First-time setup: create an admin password, then pick your Wi-Fi network (Settings tab).'
+      :'Create an admin password in Settings to protect settings and firmware updates.';
+    b.classList.remove('hidden');
+    if(!portalShown){portalShown=true;showTab('set')}
+  }else if(n.mode==='portal'){
     b.textContent='Setup mode: the light isn\'t connected to your Wi-Fi. Pick your network in Settings.';
     b.classList.remove('hidden');
     if(!portalShown){portalShown=true;showTab('set')}
   }else b.classList.add('hidden');
-  $('#pwWarn').classList.toggle('hidden',!s.defaultPw);
+  $('#createCard').classList.toggle('hidden',!s.needPw);
+  if(s.needPw){$('#lockCard').classList.add('hidden');$('#setBody').classList.add('hidden')}
+  else if($('#setBody').classList.contains('hidden'))$('#lockCard').classList.remove('hidden');
   renderWifiCur();
 
   if(s.logSeq!==lastLogSeq){
@@ -737,6 +754,19 @@ function lockSettings(){
   $('#setBody').classList.add('hidden');$('#lockCard').classList.remove('hidden');
 }
 $('#unlockBtn').onclick=()=>unlock($('#pw').value);
+$('#cBtn').onclick=async()=>{
+  const a=$('#cPw').value,b=$('#cPw2').value;
+  if(a.length<8||a.length>32||!ascii.test(a)){msg('cMsg','Password: 8-32 characters, no accents or emoji','err');return}
+  if(a!==b){msg('cMsg','The passwords don\'t match','err');return}
+  try{
+    const r=await fetch('/api/admin/create',{method:'POST',body:new URLSearchParams({pw:a})});
+    if(!r.ok)throw new Error(await r.text());
+    $('#cPw').value='';$('#cPw2').value='';$('#createCard').classList.add('hidden');
+    toast('Password created');
+    await refresh();
+    unlock(a);
+  }catch(e){msg('cMsg',e.message||'Failed','err')}
+};
 $('#pw').onkeydown=e=>{if(e.key==='Enter')unlock($('#pw').value)};
 $('#lockBtn').onclick=lockSettings;
 $('#fwBtn').onclick=()=>{location.href='/update'};
@@ -817,7 +847,7 @@ $('#dSave').onclick=async()=>{
   if(!tz){msg('dMsg','Pick a timezone','err');return}
   if(np||np2){
     if(np!==np2){msg('dMsg','The new passwords don\'t match','err');return}
-    if(np.length<4||np.length>32||!ascii.test(np)){msg('dMsg','Password: 4-32 characters, no accents or emoji','err');return}
+    if(np.length<8||np.length>32||!ascii.test(np)){msg('dMsg','Password: 8-32 characters, no accents or emoji','err');return}
   }
   try{
     const r=await aFetch('/api/settings',{method:'POST',body:new URLSearchParams({host:host,tz:tz,watts:watts,newpw:np})});

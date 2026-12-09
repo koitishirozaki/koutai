@@ -21,8 +21,9 @@ Web page (served by the ESP8266 itself) to control a 5 V LED strip from any devi
 - **Install as an app**: home-screen icon that opens like an app
 
 > The sketch lives in the `koutai/` folder: open `koutai/koutai.ino` in the Arduino IDE.
-> `config.h` here holds placeholder values: put your own Wi-Fi details and admin password in it before uploading,
-> and don't commit them back.
+> There are **no secrets in the code**: `config.h` holds only hardware settings and defaults, so it's safe to
+> commit and identical on every machine. Wi-Fi details and the admin password are entered on the light's own page
+> and stored on the light (see *First-time setup*).
 
 ## Files
 
@@ -31,7 +32,7 @@ Web page (served by the ESP8266 itself) to control a 5 V LED strip from any devi
 | `koutai.ino` | Main sketch (Wi-Fi + setup network, web server, live updates, API, timer, schedules, effects, log, stats) |
 | `webpage.h` | The web page (HTML/CSS/JS in flash, no internet needed to load it) |
 | `icons.h` | App icons and manifest for "Add to Home Screen" (generated, no need to edit) |
-| `config.h` | **Edit this**: LED pin, admin password, starting Wi-Fi/timezone (changeable later from the page) |
+| `config.h` | LED pin, PWM, default name/timezone, setup network (no secrets) |
 
 ## Wiring (single-colour 5 V strip, 2 wires: `+5V` and `−`)
 
@@ -64,9 +65,23 @@ The ESP8266 pin gives only 3.3 V / ~12 mA, so the strip is switched through an N
    `https://arduino.esp8266.com/stable/package_esp8266com_index.json`
 2. *Tools › Board › Boards Manager* → install **esp8266** (3.x).
 3. *Sketch › Include Library › Manage Libraries* → search **WebSockets** → install **"WebSockets" by Markus Sattler**.
-4. Open `koutai.ino`, edit `config.h` (at least `OTA_PASSWORD`), select your board (e.g. *NodeMCU 1.0* or *LOLIN(WEMOS) D1 mini*) and upload.
-5. Open the Serial Monitor at **115200** baud to see the IP address.
-6. On any device on the same network open **http://koutai.local** or **http://&lt;IP shown&gt;**.
+4. Open `koutai/koutai.ino`, check the LED pin in `config.h`, select your board (e.g. *NodeMCU 1.0* or
+   *LOLIN(WEMOS) D1 mini*), set *Tools › Flash Size* to a layout with OTA space (e.g. `4MB (FS:2MB OTA:~1019KB)`) and upload over USB.
+5. Do the **first-time setup** below from your phone.
+6. From then on, open **http://koutai.local** from any device on your Wi-Fi.
+
+## First-time setup
+
+1. On your phone, join the Wi-Fi network **Koutai-Setup**. A "sign in to network" page should pop up;
+   if it doesn't, open **http://192.168.4.1**.
+2. The page opens on **Settings** and asks you to **create an admin password** (8-32 characters).
+   It protects the Settings tab, the `/update` page and Arduino IDE network uploads; until it exists they are all locked.
+   It's stored only on the light and can't be read back, so keep it in a password manager.
+3. **Scan for networks**, pick yours, type its password and tap **Connect**.
+4. When it says *Connected*, switch your phone back to your home Wi-Fi and open **http://koutai.local**.
+
+Firmware updates keep everything entered here, so new versions never need secrets.
+Future features that need one (e.g. an API key) get a field in Settings and are stored the same way.
 
 Tip: reserve the ESP's IP in your router (DHCP reservation) so the address never changes, and bookmark it / "Add to Home Screen" on your phone.
 
@@ -76,7 +91,7 @@ If the light can't join your Wi-Fi (none saved, wrong password, new router…) i
 
 1. On your phone, join the Wi-Fi network **Koutai-Setup**. A "sign in to network" page should pop up;
    if it doesn't, open **http://192.168.4.1** in the browser.
-2. The page opens on **Settings**. Type the admin password and tap *Unlock*.
+2. The page opens on **Settings**. Type the admin password and tap *Unlock* (or create one, if it's the very first setup).
 3. Tap *Scan for networks*, pick yours, type its password and tap *Connect*.
 4. When it says *Connected*, switch your phone back to your home Wi-Fi and open **http://koutai.local**.
 
@@ -92,11 +107,12 @@ Changing networks from the Settings tab while connected is safe: if the new netw
 
 ## Settings tab
 
-Protected by the admin password (`OTA_PASSWORD` in `config.h` until you change it on the page). It covers
+Protected by the admin password you created at first setup. It covers
 Wi-Fi, the device **name** (the `http://<name>.local` address), **timezone**, the **admin password** and the
 **strip power** used for energy estimates. Changing the name or password restarts the light.
-Values saved from the page take priority over `config.h`. To go back to `config.h` (e.g. forgotten password),
-set `RESET_SAVED_NETWORK` to `true`, upload over USB, then set it back to `false` and upload again.
+**Forgot the admin password?** Set `RESET_SAVED_NETWORK` to `true` in `config.h`, upload over USB, then set it
+back to `false` and upload again. The light forgets its Wi-Fi, password, name, timezone and strip power and starts the
+first-time setup again; schedules, messages and usage history are kept.
 
 ## Activity tab
 
@@ -152,14 +168,14 @@ The icon works best if the address doesn't change: use `http://koutai.local`, or
 
 The first upload must be over USB. After that, either method works:
 
-1. **Before the first upload**, set `OTA_PASSWORD` (and optionally `OTA_USERNAME`) in `config.h`.
-   In *Tools › Flash Size* choose a layout with OTA space, e.g. `4MB (FS:2MB OTA:~1019KB)`.
+1. Network updates are available once the admin password exists (first-time setup).
+   *Tools › Flash Size* must be a layout with OTA space, e.g. `4MB (FS:2MB OTA:~1019KB)`.
 2. **From the Arduino IDE:** *Tools › Port* lists `koutai at 192.168.x.x` under network ports.
-   Select it and press Upload; enter the OTA password when asked.
+   Select it and press Upload; enter the admin password when asked.
    If the port doesn't appear, allow the IDE through Windows Firewall (private networks) and restart the IDE.
 3. **From a browser:** *Sketch › Export compiled binary* creates a `.bin` in the sketch folder.
    Open `http://koutai.local/update` (or the *Firmware update* link at the bottom of the page),
-   log in with `OTA_USERNAME` / `OTA_PASSWORD`, choose the `.bin` and click *Update Firmware*.
+   log in with user `admin` and the admin password, choose the `.bin` and click *Update Firmware*.
 
 The version shown at the bottom of the page (`FW_VERSION` in the sketch) confirms the new firmware is running.
 Settings and schedules are kept. If an update ever breaks Wi-Fi (e.g. a wrong password), reflash over USB.
@@ -184,7 +200,16 @@ Settings and schedules are kept. If an update ever breaks Wi-Fi (e.g. a wrong pa
 | WS   | `ws://koutai.local:81/` | Pushes the same JSON as `/api/state` whenever something changes |
 
 Settings endpoints (`/api/settings`, `/api/wifi/save`, `/api/restart`, `/api/backup`, `/api/restore`) need HTTP Basic auth with
-`OTA_USERNAME` and the admin password.
+user `admin` and the admin password. `POST /api/admin/create pw=...` creates the password and only works while none exists.
+
+## Security notes
+
+- No passwords or keys are in the source code or the repository.
+- Secrets live in the light's flash memory. Someone with physical access to the board could read them out,
+  as with most microcontroller projects.
+- The light uses plain HTTP (the ESP8266 is too small for HTTPS with a web server), so passwords are only as private as
+  your Wi-Fi. Keep it on a password-protected network and don't port-forward it to the internet.
+- Backups include the Wi-Fi password only if you tick that box; the admin password is never included.
 
 Example: `curl -X POST -d on=toggle http://koutai.local/api/light`
 

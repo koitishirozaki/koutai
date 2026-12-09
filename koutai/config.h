@@ -1,24 +1,23 @@
 #pragma once
 
 // ---------------------------------------------------------------------------
-//  Koutai - user configuration
-//  Edit this file before uploading the sketch.
+//  Koutai - configuration
 //
-//  Wi-Fi, device name, timezone, admin password and strip power can also be
-//  changed later from the web page (Settings tab). Once changed there, the
-//  values saved on the device are used instead of the ones below.
+//  This file contains NO secrets and is safe to commit and share.
+//  Wi-Fi details and the admin password are never written in the code: you
+//  enter them on the light's own web page, and they are stored on the light.
+//  First power-up: join the "Koutai-Setup" Wi-Fi network from your phone,
+//  create an admin password, then pick your Wi-Fi network.
+//
+//  Device name, timezone and strip power below are only first-boot defaults;
+//  they can be changed later in the Settings tab.
 // ---------------------------------------------------------------------------
 
 // --- Wi-Fi -----------------------------------------------------------------
-// Optional starting network. Leave as "" to set it up from your phone:
-// if the device can't connect, it opens its own Wi-Fi network (SETUP_AP_NAME)
-// where you pick your network from a list.
-#define WIFI_SSID       "YOUR_WIFI_NAME"
-#define WIFI_PASSWORD   "YOUR_WIFI_PASSWORD"
-
-// Setup network created when the device can't join your Wi-Fi.
-// Password: 8+ characters, or "" for an open network (changing settings
-// still needs the admin password below).
+// Setup network created when the device has no Wi-Fi saved or can't join it.
+// Password: 8+ characters, or "" for an open network. Even when open, nothing
+// can be changed there without the admin password (except creating it the
+// very first time).
 #define SETUP_AP_NAME     "Koutai-Setup"
 #define SETUP_AP_PASSWORD ""
 
@@ -32,12 +31,12 @@
 // (works on Windows 10+, macOS, iOS, Linux and recent Android versions).
 #define DEVICE_HOSTNAME "koutai"
 
-// --- Admin password / firmware updates over Wi-Fi (OTA) -------------------
-// Used by the Arduino IDE network upload, the http://<device>/update page and
-// the Settings tab. CHANGE THE PASSWORD before the first upload.
-// Allowed: 4-32 printable ASCII characters.
-#define OTA_USERNAME    "admin"
-#define OTA_PASSWORD    "change-me"
+// --- Admin login ---------------------------------------------------------------
+// User name for the http://<device>/update page (not a secret). The password
+// is created on the page at first setup and stored on the device; the same
+// password protects the Settings tab and Arduino IDE network uploads.
+// Until it exists, settings and firmware updates over Wi-Fi are locked.
+#define ADMIN_USERNAME  "admin"
 
 // --- LED output ------------------------------------------------------------
 // GPIO that drives the MOSFET gate. 5 = D1 on NodeMCU / Wemos D1 mini.
@@ -92,9 +91,11 @@
 // the light is switched or a setting changes.
 #define STATS_SAVE_MINUTES 60
 
-// Set to true, upload once, then set back to false: forgets the Wi-Fi, name,
-// timezone, password and strip power saved from the web page and goes back
-// to the values in this file (e.g. if you forgot the admin password).
+// Factory reset of the network settings. Set to true, upload over USB once,
+// then set back to false and upload again: forgets the saved Wi-Fi, admin
+// password, name, timezone and strip power, so the light starts the first-time
+// setup again (e.g. if you forgot the admin password). Schedules, messages and
+// usage history are kept.
 #define RESET_SAVED_NETWORK false
 
 // Maximum number of schedule entries stored on the device.

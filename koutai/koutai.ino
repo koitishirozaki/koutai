@@ -20,7 +20,8 @@
   Core:  ESP8266 Arduino core 3.x (Boards Manager: "esp8266 by ESP8266 Community")
   Library (Library Manager): "WebSockets" by Markus Sattler
 
-  Configure the pin and defaults in config.h.
+  Configure the pin and defaults in config.h (it holds no secrets: Wi-Fi and
+  the admin password are entered on the page and stored on the device).
 */
 
 #include <ESP8266WiFi.h>
@@ -39,7 +40,7 @@
 #include "icons.h"
 
 // Shown at the bottom of the page: handy to confirm an OTA update worked.
-#define FW_VERSION "2.2.1"
+#define FW_VERSION "2.3.0"
 
 // ---------------------------------------------------------------------------
 //  Persistent data (emulated EEPROM, three independent blocks)
@@ -143,6 +144,8 @@ ESP8266HTTPUpdateServer httpUpdater;
 WebSocketsServer        webSocket(81);
 DNSServer               dns;
 bool otaStarted = false;
+bool otaConfigured = false;   // OTA stays off until an admin password exists
+void enableOta();
 
 // Saving is deferred so dragging the slider doesn't wear out the flash.
 bool     savePending = false;
@@ -247,13 +250,8 @@ void copyStr(char *dst, size_t n, const char *src) {
 void netDefaults() {
   memset(&net, 0, sizeof(net));
   net.magic = NET_MAGIC;
-  if (strcmp(WIFI_SSID, "YOUR_WIFI_NAME") != 0) {
-    copyStr(net.ssid, sizeof(net.ssid), WIFI_SSID);
-    copyStr(net.pass, sizeof(net.pass), WIFI_PASSWORD);
-  }
   copyStr(net.hostname, sizeof(net.hostname), DEVICE_HOSTNAME);
   copyStr(net.tz, sizeof(net.tz), TZ_INFO);
-  copyStr(net.adminPass, sizeof(net.adminPass), OTA_PASSWORD);
   net.stripDeciWatts = (uint16_t)(STRIP_WATTS * 10 + 0.5f);
 }
 
@@ -304,7 +302,6 @@ void loadAll() {
   net.adminPass[sizeof(net.adminPass) - 1] = 0;
   if (!net.hostname[0]) copyStr(net.hostname, sizeof(net.hostname), DEVICE_HOSTNAME);
   if (!net.tz[0]) copyStr(net.tz, sizeof(net.tz), TZ_INFO);
-  if (!net.adminPass[0]) copyStr(net.adminPass, sizeof(net.adminPass), OTA_PASSWORD);
   if (net.stripDeciWatts == 0 || net.stripDeciWatts > 2000) net.stripDeciWatts = (uint16_t)(STRIP_WATTS * 10 + 0.5f);
 
   EEPROM.get(ADDR_STATS, stats);
@@ -817,9 +814,9 @@ String buildState() {
   j += F("\",\"rssi\":");          j += WiFi.RSSI();
   j += '}';
   j += F(",\"host\":");            jsonStr(j, net.hostname);
-  j += F(",\"user\":");            jsonStr(j, OTA_USERNAME);
-  j += F(",\"defaultPw\":");
-  j += (strcmp(net.adminPass, "change-me") == 0) ? F("true") : F("false");
+  j += F(",\"user\":");            jsonStr(j, ADMIN_USERNAME);
+  j += F(",\"needPw\":");
+  j += net.adminPass[0] ? F("false") : F("true");
   j += F(",\"fw\":\"" FW_VERSION "\"");
   j += '}';
   return j;
@@ -849,8 +846,13 @@ String webSource() {
 }
 
 // Settings endpoints need the admin password (sent by the page as Basic auth).
+// With no password created yet, everything protected stays locked.
 bool checkAuth() {
-  if (server.authenticate(OTA_USERNAME, net.adminPass)) return true;
+  if (!net.adminPass[0]) {
+    server.send(403, "text/plain", "Create an admin password first (Settings tab)");
+    return false;
+  }
+  if (server.authenticate(ADMIN_USERNAME, net.adminPass)) return true;
   server.send(401, "text/plain", "Wrong password");
   return false;
 }
@@ -931,7 +933,7 @@ void onNetworkUp() {
   } else {
     MDNS.notifyAPChange();
   }
-  if (!otaStarted) {
+  if (!otaStarted && otaConfigured) {
     ArduinoOTA.begin(false);   // mDNS is already handled above
     otaStarted = true;
   }
@@ -1302,6 +1304,25 @@ bool printableAscii(const String &s) {
   return true;
 }
 
+bool validAdminPass(const String &p) {
+  return p.length() >= 8 && p.length() <= 32 && printableAscii(p);
+}
+
+// POST /api/admin/create  pw=...   First-time setup only: works while no admin
+// password exists, then never again (changing it needs the current one).
+void handleAdminCreate() {
+  if (net.adminPass[0]) return sendError(403, F("An admin password already exists"));
+  String pw = server.arg("pw");
+  if (!validAdminPass(pw)) return sendError(400, F("Password: 8-32 characters (letters, numbers, symbols)"));
+  copyStr(net.adminPass, sizeof(net.adminPass), pw.c_str());
+  saveAll();
+  enableOta();
+  String src = webSource();
+  addLog(LOG_SYSTEM, "Admin password created · %s", src.c_str());
+  notifyState();
+  sendJson(F("{\"ok\":true}"));
+}
+
 // POST /api/settings  host tz watts [newpw]   (needs password)
 // Name or password changes restart the device so everything picks them up.
 void handleSettingsSave() {
@@ -1316,8 +1337,8 @@ void handleSettingsSave() {
   if (tz.length() < 3 || tz.length() >= sizeof(net.tz) || !printableAscii(tz)) return sendError(400, F("Invalid timezone"));
   float w = watts.toFloat();
   if (w < 0.1f || w > 200.0f) return sendError(400, F("Strip power: 0.1-200 W"));
-  if (newpw.length() && (newpw.length() < 4 || newpw.length() > 32 || !printableAscii(newpw)))
-    return sendError(400, F("Password: 4-32 characters (letters, numbers, symbols)"));
+  if (newpw.length() && !validAdminPass(newpw))
+    return sendError(400, F("Password: 8-32 characters (letters, numbers, symbols)"));
 
   bool restart = (host != net.hostname) || (newpw.length() && newpw != net.adminPass);
   bool tzChanged = (tz != net.tz);
@@ -1814,7 +1835,19 @@ void setupOta() {
   ArduinoOTA.onError([](ota_error_t e) { addLog(LOG_SYSTEM, "Firmware update failed (error %u)", (unsigned)e); });
 
   // Browser upload page at /update, protected by user name + admin password.
-  httpUpdater.setup(&server, "/update", OTA_USERNAME, net.adminPass);
+  httpUpdater.setup(&server, "/update", ADMIN_USERNAME, net.adminPass);
+}
+
+// Turns on Arduino IDE uploads and the /update page, but only once an admin
+// password exists (an empty password would leave them open to anyone).
+void enableOta() {
+  if (otaConfigured || !net.adminPass[0]) return;
+  setupOta();
+  otaConfigured = true;
+  if (netState == NET_ONLINE && !otaStarted) {
+    ArduinoOTA.begin(false);
+    otaStarted = true;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1867,8 +1900,9 @@ void setup() {
   server.on("/apple-touch-icon.png", HTTP_GET, []() { sendPng(ICON_APPLE_180, sizeof(ICON_APPLE_180)); });
   server.on("/apple-touch-icon-precomposed.png", HTTP_GET, []() { sendPng(ICON_APPLE_180, sizeof(ICON_APPLE_180)); });
   server.on("/favicon.ico", HTTP_GET, []() { sendPng(ICON_192, sizeof(ICON_192)); });
+  server.on("/api/admin/create", HTTP_POST, handleAdminCreate);
   server.onNotFound(handleNotFound);
-  setupOta();
+  enableOta();
   server.begin();
 
   webSocket.begin();
