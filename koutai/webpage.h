@@ -112,6 +112,21 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
 .msg{font-size:14px;margin-top:12px;color:var(--mut)}
 .msg.err{color:var(--danger)}
 .msg.ok{color:var(--ok)}
+/* Responsive: one column on phones; cards spread into columns on wider screens. */
+@media (min-width:760px){
+main{max-width:1040px}
+.cols{display:grid;gap:0 14px;align-items:start;grid-template-columns:1fr 1fr}
+#tab-ctl{grid-template-areas:"a c" "b c";grid-template-rows:auto 1fr}
+.ga{grid-area:a}.gb{grid-area:b}.gc{grid-area:c}
+#tab-set{columns:2;column-gap:14px}
+#setBody{display:contents}
+#tab-set .card{break-inside:avoid}
+}
+@media (min-width:1200px){
+main{max-width:1440px}
+#tab-ctl{grid-template-columns:repeat(3,1fr);grid-template-areas:"a b c";grid-template-rows:auto}
+#tab-set{columns:3}
+}
 </style>
 </head>
 <body>
@@ -130,7 +145,8 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
 </nav>
 
 <!-- ======================= CONTROL ======================= -->
-<div id="tab-ctl">
+<div id="tab-ctl" class="cols">
+<div class="ga">
 <section class="card">
   <button id="power" class="power">OFF</button>
   <div class="row" style="margin-top:14px">
@@ -155,7 +171,9 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
   </div>
   <div id="sleepInfo" class="sub hidden" style="margin:10px 0 0"></div>
 </section>
+</div>
 
+<div class="gb">
 <section class="card">
   <h2>Messages</h2>
   <div id="mNow" class="morse-now hidden">
@@ -184,7 +202,9 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
     </div>
   </div>
 </section>
+</div>
 
+<div class="gc">
 <section class="card">
   <h2>Timer</h2>
   <div id="timerRun" class="hidden">
@@ -236,9 +256,10 @@ label.s{font-size:13px;color:var(--mut);display:block;margin-bottom:4px}
   </div>
 </section>
 </div>
+</div>
 
 <!-- ======================= ACTIVITY ======================= -->
-<div id="tab-act" class="hidden">
+<div id="tab-act" class="cols hidden">
 <section class="card">
   <h2>Usage</h2>
   <div class="stats">
