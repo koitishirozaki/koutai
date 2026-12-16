@@ -100,3 +100,9 @@
 
 // Maximum number of schedule entries stored on the device (at most 18).
 #define MAX_SCHEDULES   12
+
+// --- Home Assistant (MQTT) ---------------------------------------------------
+// Turned on and set up in Settings > Home Assistant (broker address, user and
+// password are stored on the device). This is Home Assistant's MQTT discovery
+// prefix; change it only if you changed it in Home Assistant too.
+#define MQTT_DISCOVERY_PREFIX "homeassistant"

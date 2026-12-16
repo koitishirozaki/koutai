@@ -361,6 +361,20 @@ main{max-width:1440px}
 </section>
 
 <section class="card">
+  <h2>Home Assistant</h2>
+  <div class="hint" style="margin:0 0 4px">Connect to Home Assistant's MQTT broker (e.g. the Mosquitto add-on). The light then appears there by itself, with brightness and effects.</div>
+  <label class="chk"><input type="checkbox" id="qOn"> Connect to Home Assistant</label>
+  <div class="row"><div class="grow"><label class="s">Broker IP address</label><input id="qHost" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="63" placeholder="e.g. 192.168.0.10"></div>
+    <div style="width:90px"><label class="s">Port</label><input id="qPort" type="number" min="1" max="65535" inputmode="numeric"></div></div>
+  <div class="hint">Use the Home Assistant IP address: names ending in .local don't work here.</div>
+  <div class="row"><div class="grow"><label class="s">MQTT user</label><input id="qUser" type="text" autocapitalize="off" autocorrect="off" spellcheck="false" maxlength="31" autocomplete="off"></div></div>
+  <div class="row"><div class="grow"><label class="s">MQTT password</label><input id="qPw" type="password" autocomplete="new-password" maxlength="63"></div></div>
+  <div class="row"><button id="qSave" class="pri grow">Save</button></div>
+  <div id="qStat" class="hint"></div>
+  <div id="qMsg" class="msg hidden"></div>
+</section>
+
+<section class="card">
   <h2>Backup</h2>
   <div class="hint" style="margin:0 0 4px">Save schedules, light and device settings and usage history to a file. Restore it after a reset, or onto another light.</div>
   <label class="chk"><input type="checkbox" id="bkWifi"> Include the Wi-Fi password</label>
@@ -527,6 +541,7 @@ function render(s){
     if(!portalShown){portalShown=true;showTab('set')}
   }else b.classList.add('hidden');
   $('#outBtn').classList.toggle('hidden',!s.login);
+  $('#qStat').textContent='Status: '+MQ[s.mqtt||0];
   $('#createCard').classList.toggle('hidden',!s.needPw);
   if(s.needPw){$('#lockCard').classList.add('hidden');$('#setBody').classList.add('hidden')}
   else if($('#setBody').classList.contains('hidden'))$('#lockCard').classList.remove('hidden');
@@ -786,6 +801,7 @@ async function unlock(p,quiet){
     if(!$('#wSsid').value)$('#wSsid').value=s.ssid;
     $('#newPw').value='';$('#newPw2').value='';$('#pw').value='';
     renderLogin(s.login||{});
+    renderMqtt(s.mqtt||{});
     renderWifiCur();
   }catch(e){pw=null;if(!quiet)toast(e.message)}
 }
@@ -838,6 +854,23 @@ async function saveLogin(extra){
 }
 $('#lSave').onclick=()=>saveLogin();
 $('#lOut').onclick=()=>{if(confirm('Sign out every other phone and computer? They will need the login again.'))saveLogin({signout:1})};
+// ---------- Home Assistant (MQTT) ----------
+const MQ=['off','connecting\u2026','connected','can\'t reach the broker (details in the Activity log)'];
+function renderMqtt(q){
+  $('#qOn').checked=!!q.on;$('#qHost').value=q.host||'';$('#qPort').value=q.port||1883;$('#qUser').value=q.user||'';
+  $('#qPw').value='';$('#qPw').placeholder=q.hasPw?'Leave empty to keep it':'';
+}
+$('#qSave').onclick=async()=>{
+  const on=$('#qOn').checked,h=$('#qHost').value.trim(),u=$('#qUser').value.trim(),a=$('#qPw').value,p=$('#qPort').value||1883;
+  if(on&&!h){msg('qMsg','Type the broker address','err');return}
+  if(/\.local\.?$/i.test(h)){msg('qMsg','Use the IP address: .local names don\'t work here','err');return}
+  if(!ascii.test(h+u+a)){msg('qMsg','No accents or emoji, please','err');return}
+  try{
+    await aFetch('/api/mqtt/save',{method:'POST',body:new URLSearchParams({on:on?1:0,host:h,port:p,user:u,pw:a})});
+    const s=await aFetch('/api/settings');renderMqtt(s.mqtt||{});
+    msg('qMsg',on?'Saved, connecting\u2026':'Off, and removed from Home Assistant','ok');
+  }catch(e){msg('qMsg',e.message,'err')}
+};
 $('#outBtn').onclick=async()=>{
   try{await fetch('/api/logout',{method:'POST'})}catch(e){}
   lockSettings();location.replace('/');

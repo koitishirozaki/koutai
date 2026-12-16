@@ -19,6 +19,7 @@ Web page (served by the ESP8266 itself) to control a 5 V LED strip from any devi
 - **Messages**: blink saved words in Morse code ("COFFEE" included), up to 8 messages
 - **Backup / restore**: save schedules, messages, settings and usage history to a file and load them back
 - **Install as an app**: home-screen icon that opens like an app
+- **Home Assistant** (optional): joins over MQTT and appears there by itself as a dimmable light with the effects
 
 > The sketch lives in the `koutai/` folder: open `koutai/koutai.ino` in the Arduino IDE.
 > There are **no secrets in the code**: `config.h` holds only hardware settings and defaults, so it's safe to
@@ -29,7 +30,7 @@ Web page (served by the ESP8266 itself) to control a 5 V LED strip from any devi
 
 | File | Purpose |
 |---|---|
-| `koutai.ino` | Main sketch (Wi-Fi + setup network, web server, live updates, API, timer, schedules, effects, log, stats) |
+| `koutai.ino` | Main sketch (Wi-Fi + setup network, web server, live updates, API, timer, schedules, effects, log, stats, MQTT) |
 | `webpage.h` | The web page (HTML/CSS/JS in flash, no internet needed to load it) |
 | `icons.h` | App icons and manifest for "Add to Home Screen" (generated, no need to edit) |
 | `config.h` | LED pin, PWM, default name/timezone, setup network (no secrets) |
@@ -64,7 +65,8 @@ The ESP8266 pin gives only 3.3 V / ~12 mA, so the strip is switched through an N
 1. Arduino IDE → *File › Preferences* → Additional boards URL:
    `https://arduino.esp8266.com/stable/package_esp8266com_index.json`
 2. *Tools › Board › Boards Manager* → install **esp8266** (3.x).
-3. *Sketch › Include Library › Manage Libraries* → search **WebSockets** → install **"WebSockets" by Markus Sattler**.
+3. *Sketch › Include Library › Manage Libraries* → search **WebSockets** → install **"WebSockets" by Markus Sattler**,
+   then search **PubSubClient** → install **"PubSubClient" by Nick O'Leary**.
 4. Open `koutai/koutai.ino`, check the LED pin in `config.h`, select your board (e.g. *NodeMCU 1.0* or
    *LOLIN(WEMOS) D1 mini*), set *Tools › Flash Size* to a layout with OTA space (e.g. `4MB (FS:2MB OTA:~1019KB)`) and upload over USB.
 5. Do the **first-time setup** below from your phone.
@@ -122,6 +124,26 @@ who isn't signed in. A browser stays signed in for a year (cookie), until you ta
 **Sign out all other devices**. The admin account (`admin` + admin password) is always accepted on the sign-in
 screen, so you can't lock yourself out. Only a salted hash of the login password is stored. After 5 wrong tries,
 sign-in pauses for 30 seconds.
+
+### Home Assistant (optional)
+
+Off by default. The light talks to Home Assistant over MQTT and announces itself (MQTT discovery), so it shows up
+as a light with on/off, brightness and the effects list, and every change made on the page, by a schedule or by the
+timer shows up in Home Assistant right away.
+
+1. In Home Assistant: *Settings › Apps › Install app* (called *Add-ons* before 2026.2) → install **Mosquitto broker** and start it.
+2. *Settings › People › Users* (advanced mode on) → add a user for the light, e.g. `koutai`, with a password.
+   Mosquitto accepts any Home Assistant user.
+3. *Settings › Devices & services*: Home Assistant offers to set up the discovered **MQTT** integration → *Submit*.
+4. On the light: Settings › *Home Assistant* → tick **Connect to Home Assistant**, type Home Assistant's **IP address**
+   (e.g. `192.168.0.10`; `homeassistant.local` doesn't work from the ESP8266), port `1883`, the user and password → *Save*.
+   The status line turns to *connected* and the light appears under *Settings › Devices & services › MQTT*.
+
+Topics (`<name>` is the device name): `koutai/<name>/set` (commands, JSON), `koutai/<name>/state` (retained JSON),
+`koutai/<name>/status` (`online`/`offline`, also sent by the broker if the light drops off). The discovery config is at
+`homeassistant/light/koutai_<chip id>/config`. Unticking the box removes the light from Home Assistant.
+If the broker is down the light keeps working and retries every 5 s, backing off to every 5 min.
+The MQTT password is stored on the light as-is (like the Wi-Fi password) and is not included in backups.
 
 ## Activity tab
 
@@ -216,6 +238,7 @@ can send HTTP Basic auth with the login or the admin account, e.g.
 `curl -u myuser:mypass -X POST -d on=toggle http://koutai.local/api/light`.
 `POST /api/login user=..&pw=..` signs a browser in, `POST /api/logout` signs it out, and
 `POST /api/login/save on=0|1 user=.. [pw=..] [signout=1]` (admin auth) changes the login.
+`POST /api/mqtt/save on=0|1 host=.. port=.. user=.. [pw=..]` (admin auth) changes the Home Assistant link.
 
 ## Security notes
 

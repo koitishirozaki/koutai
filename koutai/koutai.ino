@@ -15,10 +15,12 @@
   - Messages: saved words blinked in Morse code (e.g. "COFFEE")
   - Installs as an app on the phone's home screen (icon + manifest)
   - Firmware updates over Wi-Fi: Arduino IDE network port or /update page
+  - Home Assistant (optional): MQTT with auto-discovery, set up in Settings
 
   Board: any ESP8266 (NodeMCU 1.0, Wemos D1 mini, ...)
   Core:  ESP8266 Arduino core 3.x (Boards Manager: "esp8266 by ESP8266 Community")
-  Library (Library Manager): "WebSockets" by Markus Sattler
+  Libraries (Library Manager): "WebSockets" by Markus Sattler,
+                               "PubSubClient" by Nick O'Leary
 
   Configure the pin and defaults in config.h (it holds no secrets: Wi-Fi and
   the admin password are entered on the page and stored on the device).
@@ -31,6 +33,7 @@
 #include <ArduinoOTA.h>
 #include <DNSServer.h>
 #include <WebSocketsServer.h>
+#include <PubSubClient.h>
 #include <EEPROM.h>
 #include <time.h>
 #include <stdarg.h>
@@ -42,17 +45,18 @@
 #include "icons.h"
 
 // Shown at the bottom of the page: handy to confirm an OTA update worked.
-#define FW_VERSION "2.4.0"
+#define FW_VERSION "2.5.0"
 
 // ---------------------------------------------------------------------------
 //  Persistent data (emulated EEPROM, independent blocks with their own magic)
 // ---------------------------------------------------------------------------
-#define EEPROM_SIZE    1024
+#define EEPROM_SIZE    1280  // grew from 1024 for MQTT; older blocks keep their place
 #define ADDR_SETTINGS  0
 #define ADDR_AUTH      160   // page login; Settings must stay below this
 #define ADDR_NET       256
 #define ADDR_STATS     512
 #define ADDR_MSGS      704
+#define ADDR_MQTT      1024
 #define STATS_DAYS     14
 #define MAX_MSGS       8
 #define MSG_LEN        32
@@ -63,6 +67,7 @@ static const uint32_t NET_MAGIC      = 0x4E455401;
 static const uint32_t STATS_MAGIC    = 0x53544101;
 static const uint32_t MSGS_MAGIC     = 0x4D534701;
 static const uint32_t AUTH_MAGIC     = 0x4C4F4701;
+static const uint32_t MQTT_MAGIC     = 0x4D515401;
 
 struct Schedule {
   uint8_t used;        // slot occupied
@@ -152,13 +157,26 @@ struct Messages {
 };
 
 static_assert(ADDR_STATS + sizeof(Stats) <= ADDR_MSGS, "Stats too big");
-static_assert(ADDR_MSGS + sizeof(Messages) <= EEPROM_SIZE, "Messages too big");
+static_assert(ADDR_MSGS + sizeof(Messages) <= ADDR_MQTT, "Messages too big");
+
+// Home Assistant link over MQTT (Settings > Home Assistant). Off by default.
+struct MqttConfig {
+  uint32_t magic;
+  uint8_t  enabled;
+  uint8_t  pad;
+  uint16_t port;
+  char     host[64];   // broker IP or DNS name (.local names don't resolve here)
+  char     user[32];
+  char     pass[64];
+};
+static_assert(ADDR_MQTT + sizeof(MqttConfig) <= EEPROM_SIZE, "MqttConfig too big");
 
 Settings  settings;
 AuthConfig auth;
 NetConfig net;
 Stats     stats;
 Messages  msgs;
+MqttConfig mqttCfg;
 
 ESP8266WebServer        server(80);
 ESP8266HTTPUpdateServer httpUpdater;
@@ -200,6 +218,9 @@ bool    clockWasValid = false;
 // Live updates
 bool     statePending = false;
 uint32_t lastBroadcastMs = 0;
+
+// Home Assistant / MQTT link: 0 off, 1 connecting, 2 connected, 3 failing
+uint8_t mqttStatus = 0;
 
 // Pending restart (after changing name or password)
 uint32_t restartAtMs = 0;
@@ -288,6 +309,7 @@ void saveAll() {
   EEPROM.put(ADDR_NET, net);
   EEPROM.put(ADDR_STATS, stats);
   EEPROM.put(ADDR_MSGS, msgs);
+  EEPROM.put(ADDR_MQTT, mqttCfg);
   EEPROM.commit();
   savePending = false;
   statsDirty = false;
@@ -362,6 +384,20 @@ void loadAll() {
   for (uint8_t i = 0; i < MAX_MSGS; i++) msgs.text[i][MSG_LEN - 1] = 0;
   if (msgs.unitMs < 60 || msgs.unitMs > 1000) msgs.unitMs = 250;
   if (msgs.repeat > 10) msgs.repeat = 1;
+
+  // MQTT block: new on devices updated from older firmware (reads as "off").
+  EEPROM.get(ADDR_MQTT, mqttCfg);
+  if (mqttCfg.magic != MQTT_MAGIC) {
+    memset(&mqttCfg, 0, sizeof(mqttCfg));
+    mqttCfg.magic = MQTT_MAGIC;
+    mqttCfg.port = 1883;
+    dirty = true;
+  }
+  mqttCfg.host[sizeof(mqttCfg.host) - 1] = 0;
+  mqttCfg.user[sizeof(mqttCfg.user) - 1] = 0;
+  mqttCfg.pass[sizeof(mqttCfg.pass) - 1] = 0;
+  if (!mqttCfg.port) mqttCfg.port = 1883;
+  if (!mqttCfg.host[0]) mqttCfg.enabled = 0;
 
   if (dirty) saveAll();
 }
@@ -856,6 +892,7 @@ String buildState() {
   j += F(",\"user\":");            jsonStr(j, ADMIN_USERNAME);
   j += F(",\"login\":");
   j += auth.enabled ? F("true") : F("false");
+  j += F(",\"mqtt\":");      j += mqttStatus;
   j += F(",\"needPw\":");
   j += net.adminPass[0] ? F("false") : F("true");
   j += F(",\"fw\":\"" FW_VERSION "\"");
@@ -1463,7 +1500,7 @@ void handleAuth() {
 void handleSettingsGet() {
   if (!checkAuth()) return;
   String j;
-  j.reserve(300);
+  j.reserve(460);
   j += F("{\"host\":");   jsonStr(j, net.hostname);
   j += F(",\"tz\":");     jsonStr(j, net.tz);
   j += F(",\"watts\":");  j += String(net.stripDeciWatts / 10.0f, 1);
@@ -1471,6 +1508,11 @@ void handleSettingsGet() {
   j += F(",\"login\":{\"on\":"); j += auth.enabled ? F("true") : F("false");
   j += F(",\"user\":");  jsonStr(j, auth.user);
   j += F(",\"hasPw\":"); j += auth.hasPw ? F("true") : F("false");
+  j += F("},\"mqtt\":{\"on\":"); j += mqttCfg.enabled ? F("true") : F("false");
+  j += F(",\"host\":");  jsonStr(j, mqttCfg.host);
+  j += F(",\"port\":");  j += mqttCfg.port;
+  j += F(",\"user\":");  jsonStr(j, mqttCfg.user);
+  j += F(",\"hasPw\":"); j += mqttCfg.pass[0] ? F("true") : F("false");
   j += F("}}");
   sendJson(j);
 }
@@ -2079,6 +2121,251 @@ void handleNotFound() {
 }
 
 // ---------------------------------------------------------------------------
+//  Home Assistant over MQTT (optional, Settings > Home Assistant)
+//  The light joins Home Assistant through its MQTT broker (e.g. the Mosquitto
+//  add-on) and announces itself with MQTT discovery, so it shows up on its
+//  own as a dimmable light with the effects list. Every change, from any
+//  source (page, schedule, timer, Home Assistant), is sent back as state.
+//  Topics: koutai/<name>/set, /state, /status (online/offline, retained).
+// ---------------------------------------------------------------------------
+#define MQTT_RETRY_MIN_MS 5000UL
+#define MQTT_RETRY_MAX_MS 300000UL
+
+WiFiClient   mqttNet;
+PubSubClient mqtt(mqttNet);
+uint32_t mqttRetryAtMs = 0;
+uint32_t mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
+bool     mqttWasUp = false;
+bool     mqttAnnounce = false;               // (re)send discovery + availability
+int16_t  pubOn = -1, pubBri = -1, pubFx = -1; // last state sent
+uint32_t pubAtMs = 0;
+char     mqttBase[48];   // "koutai/<name>"
+char     mqttId[20];     // "koutai_<chip id>", also the Home Assistant unique id
+
+void mqttTopic(char *buf, size_t n, const char *suffix) {
+  snprintf(buf, n, "%s/%s", mqttBase, suffix);
+}
+
+void mqttDiscoveryTopic(char *buf, size_t n) {
+  snprintf(buf, n, MQTT_DISCOVERY_PREFIX "/light/%s/config", mqttId);
+}
+
+// Retained config that makes the light appear in Home Assistant.
+void mqttPublishDiscovery() {
+  String j;
+  j.reserve(720);
+  j += F("{\"~\":\""); j += mqttBase;
+  j += F("\",\"name\":null,\"uniq_id\":\""); j += mqttId;
+  j += F("\",\"schema\":\"json\",\"cmd_t\":\"~/set\",\"stat_t\":\"~/state\",\"avty_t\":\"~/status\""
+         ",\"brightness\":true,\"brightness_scale\":100,\"supported_color_modes\":[\"brightness\"]"
+         ",\"effect\":true,\"effect_list\":[");
+  for (uint8_t i = 0; i < EFFECT_COUNT; i++) {
+    if (i) j += ',';
+    jsonStr(j, FX_NAMES[i]);
+  }
+  j += F("],\"dev\":{\"ids\":[\""); j += mqttId;
+  j += F("\"],\"name\":");          jsonStr(j, net.hostname);
+  j += F(",\"mf\":\"Koutai\",\"mdl\":\"ESP8266 LED strip\",\"sw\":\"" FW_VERSION "\",\"configuration_url\":\"http://");
+  j += WiFi.localIP().toString();
+  j += F("/\"}}");
+
+  char t[80];
+  mqttDiscoveryTopic(t, sizeof(t));
+  // Streamed, so the client's small receive buffer is enough.
+  mqtt.beginPublish(t, j.length(), true);
+  mqtt.print(j);
+  mqtt.endPublish();
+}
+
+void mqttPublishState() {
+  char t[64], b[100];
+  mqttTopic(t, sizeof(t), "state");
+  snprintf(b, sizeof(b), "{\"state\":\"%s\",\"brightness\":%u,\"effect\":\"%s\",\"color_mode\":\"brightness\"}",
+           settings.isOn ? "ON" : "OFF", settings.brightness, FX_NAMES[settings.effect]);
+  if (mqtt.publish(t, b, true)) {
+    pubOn = settings.isOn; pubBri = settings.brightness; pubFx = settings.effect;
+  }
+  pubAtMs = millis();
+}
+
+// Points at the value after "key": in a flat JSON object, or nullptr.
+const char *jsonVal(const char *s, const char *key) {
+  char pat[16];
+  snprintf(pat, sizeof(pat), "\"%s\"", key);
+  const char *p = strstr(s, pat);
+  if (!p) return nullptr;
+  p += strlen(pat);
+  while (*p == ' ') p++;
+  if (*p != ':') return nullptr;
+  p++;
+  while (*p == ' ') p++;
+  return p;
+}
+
+// Commands from Home Assistant: {"state":"ON","brightness":40,"effect":"Drift"}
+void onMqttMessage(char *topic, uint8_t *payload, unsigned int len) {
+  char m[200];
+  if (len >= sizeof(m)) return;
+  memcpy(m, payload, len);
+  m[len] = 0;
+
+  if (strcmp(topic, MQTT_DISCOVERY_PREFIX "/status") == 0) {
+    if (strncmp(m, "online", 6) == 0) mqttAnnounce = true;   // Home Assistant restarted
+    return;
+  }
+
+  int on = -1, b = -1, e = -1;
+  const char *v;
+  if ((v = jsonVal(m, "state"))) {
+    if (strncmp(v, "\"ON\"", 4) == 0) on = 1;
+    else if (strncmp(v, "\"OFF\"", 5) == 0) on = 0;
+  }
+  if ((v = jsonVal(m, "brightness"))) b = constrain(atoi(v), 1, 100);
+  if ((v = jsonVal(m, "effect")) && *v == '"') {
+    v++;
+    for (uint8_t i = 0; i < EFFECT_COUNT; i++) {
+      size_t n = strlen(FX_NAMES[i]);
+      if (strncmp(v, FX_NAMES[i], n) == 0 && v[n] == '"') e = i;
+    }
+  }
+  if (on == -1 && b == -1 && e == -1) return;
+
+  const char *src = "Home Assistant";
+  if (on != -1) stopMorse(src);   // like the power button on the page
+  if ((b != -1 || e != -1) && on == -1 && !settings.isOn) on = 1;
+  setLight(on, b, src, e);
+  pubOn = -1;   // always answer, so Home Assistant shows what really happened
+}
+
+const char *mqttErrText(int s) {
+  switch (s) {
+    case MQTT_CONNECTION_TIMEOUT:     return "no answer";
+    case MQTT_CONNECT_FAILED:         return "not reachable";
+    case MQTT_CONNECT_BAD_CREDENTIALS:
+    case MQTT_CONNECT_UNAUTHORIZED:   return "wrong user or password";
+    default:                          return "refused";
+  }
+}
+
+// Disconnects. forget = also remove the light from Home Assistant.
+void mqttStop(bool forget) {
+  if (mqtt.connected()) {
+    char t[80];
+    if (forget) {
+      mqttDiscoveryTopic(t, sizeof(t));
+      mqtt.publish(t, (const uint8_t *)"", 0, true);
+      mqttTopic(t, sizeof(t), "state");
+      mqtt.publish(t, (const uint8_t *)"", 0, true);
+    }
+    mqttTopic(t, sizeof(t), "status");
+    mqtt.publish(t, "offline", true);
+    mqtt.disconnect();
+  }
+  mqttWasUp = false;
+}
+
+// Applies the saved settings (at start-up and after saving them).
+void mqttBegin() {
+  snprintf(mqttId, sizeof(mqttId), "koutai_%06x", ESP.getChipId());
+  snprintf(mqttBase, sizeof(mqttBase), "koutai/%s", net.hostname);
+  mqtt.setServer(mqttCfg.host, mqttCfg.port);
+  mqtt.setCallback(onMqttMessage);
+  mqttNet.setTimeout(2000);   // a broker that's down stalls the loop at most ~2 s per try
+  mqttRetryAtMs = millis();
+  mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
+  mqttStatus = mqttCfg.enabled ? 1 : 0;
+  notifyState();
+}
+
+void mqttLoop() {
+  if (!mqttCfg.enabled) return;
+  if (netState != NET_ONLINE || WiFi.status() != WL_CONNECTED) {
+    if (mqttWasUp) { mqtt.disconnect(); mqttWasUp = false; mqttStatus = 1; notifyState(); }
+    return;
+  }
+  if (!mqtt.connected()) {
+    if (mqttWasUp) {
+      mqttWasUp = false;
+      mqttStatus = 1;
+      addLog(LOG_SYSTEM, "Home Assistant link lost, reconnecting");
+      mqttRetryAtMs = millis() + MQTT_RETRY_MIN_MS;
+      mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
+    }
+    if ((int32_t)(millis() - mqttRetryAtMs) < 0) return;
+
+    char will[64], cid[24];
+    mqttTopic(will, sizeof(will), "status");
+    snprintf(cid, sizeof(cid), "koutai-%06x", ESP.getChipId());
+    bool hasUser = mqttCfg.user[0] != 0;
+    if (!mqtt.connect(cid, hasUser ? mqttCfg.user : nullptr, hasUser ? mqttCfg.pass : nullptr,
+                      will, 0, true, "offline")) {
+      mqttRetryAtMs = millis() + mqttRetryDelayMs;
+      mqttRetryDelayMs = std::min<uint32_t>(mqttRetryDelayMs * 2, MQTT_RETRY_MAX_MS);
+      if (mqttStatus != 3) {
+        mqttStatus = 3;
+        addLog(LOG_SYSTEM, "Home Assistant: can't connect to %s (%s)", mqttCfg.host, mqttErrText(mqtt.state()));
+      }
+      return;
+    }
+    mqttWasUp = true;
+    mqttStatus = 2;
+    mqttRetryDelayMs = MQTT_RETRY_MIN_MS;
+    addLog(LOG_SYSTEM, "Home Assistant connected (MQTT %s)", mqttCfg.host);
+    char t[64];
+    mqttTopic(t, sizeof(t), "set");
+    mqtt.subscribe(t);
+    mqtt.subscribe(MQTT_DISCOVERY_PREFIX "/status");
+    mqttAnnounce = true;
+  }
+  mqtt.loop();
+  if (mqttAnnounce) {
+    mqttAnnounce = false;
+    mqttPublishDiscovery();
+    char t[64];
+    mqttTopic(t, sizeof(t), "status");
+    mqtt.publish(t, "online", true);
+    pubOn = -1;
+  }
+  // Slider drags send at most 4 updates a second.
+  if ((pubOn != settings.isOn || pubBri != settings.brightness || pubFx != settings.effect) &&
+      millis() - pubAtMs >= 250) mqttPublishState();
+}
+
+// POST /api/mqtt/save  on host port user [pw]   (needs password)
+// Turning it off also removes the light from Home Assistant.
+void handleMqttSave() {
+  if (!checkAuth()) return;
+  bool on = server.arg("on") == "1";
+  String host = server.arg("host"); host.trim();
+  String user = server.arg("user"); user.trim();
+  String pw = server.arg("pw");
+  long port = argLong("port", 1883);
+
+  if (on && !host.length()) return sendError(400, F("Type the broker address"));
+  if (host.length() >= sizeof(mqttCfg.host) || !printableAscii(host) || host.indexOf(' ') >= 0)
+    return sendError(400, F("Invalid broker address"));
+  if (port < 1 || port > 65535) return sendError(400, F("Port: 1-65535"));
+  if (user.length() >= sizeof(mqttCfg.user) || !printableAscii(user)) return sendError(400, F("User: up to 31 characters"));
+  if (pw.length() >= sizeof(mqttCfg.pass) || !printableAscii(pw)) return sendError(400, F("Password: up to 63 characters"));
+
+  mqttStop(mqttCfg.enabled && !on);
+  copyStr(mqttCfg.host, sizeof(mqttCfg.host), host.c_str());
+  copyStr(mqttCfg.user, sizeof(mqttCfg.user), user.c_str());
+  if (pw.length()) copyStr(mqttCfg.pass, sizeof(mqttCfg.pass), pw.c_str());
+  if (!user.length()) mqttCfg.pass[0] = 0;
+  mqttCfg.port = (uint16_t)port;
+  bool was = mqttCfg.enabled;
+  mqttCfg.enabled = on ? 1 : 0;
+  saveAll();
+  mqttBegin();
+
+  String src = webSource();
+  if (on != was) addLog(LOG_SYSTEM, on ? "Home Assistant link turned on · %s" : "Home Assistant link turned off · %s", src.c_str());
+  else addLog(LOG_SYSTEM, "Home Assistant settings changed · %s", src.c_str());
+  sendJson(F("{\"ok\":true}"));
+}
+
+// ---------------------------------------------------------------------------
 //  OTA
 // ---------------------------------------------------------------------------
 void setupOta() {
@@ -2166,6 +2453,7 @@ void setup() {
   server.on("/api/login", HTTP_POST, handleLogin);
   server.on("/api/logout", HTTP_POST, handleLogout);
   server.on("/api/login/save", HTTP_POST, handleLoginSave);
+  server.on("/api/mqtt/save", HTTP_POST, handleMqttSave);
   server.collectHeaders("Cookie");   // for the page login cookie
   server.onNotFound(handleNotFound);
   enableOta();
@@ -2174,6 +2462,7 @@ void setup() {
   webSocket.begin();
   webSocket.onEvent(onWsEvent);
   applyWsLogin();
+  mqttBegin();
   Serial.println(F("[http] page on port 80, live updates on port 81"));
 }
 
@@ -2193,8 +2482,10 @@ void loop() {
   tickStats();
   handleSave();
   handleBroadcast();
+  mqttLoop();
 
   if (restartAtMs && (int32_t)(millis() - restartAtMs) >= 0) {
+    mqttStop(false);
     saveAll();
     delay(100);
     ESP.restart();

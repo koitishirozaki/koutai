@@ -14,8 +14,8 @@ env:
   # GUESS: latest esp8266 core 3.x; pin a version (e.g. "esp8266:esp8266@3.1.2") for reproducible builds.
   CORE: esp8266:esp8266
   CORE_URL: https://arduino.esp8266.com/stable/package_esp8266com_index.json
-  # GUESS: only external library is "WebSockets" by Markus Sattler, latest version.
-  LIBS: WebSockets
+  # External libraries: "WebSockets" by Markus Sattler and "PubSubClient" by Nick O'Leary, latest versions.
+  LIBS: WebSockets PubSubClient
 
 jobs:
   build:
